@@ -1,0 +1,33 @@
+import Foundation
+
+/// GitLab REST v4 返回的 project JSON
+struct ProjectDTO: Decodable {
+    let id: Int
+    let name: String
+    let path_with_namespace: String
+    let http_url_to_repo: URL
+    let ssh_url_to_repo: URL
+    let default_branch: String?
+    let last_activity_at: Date?
+    let web_url: URL
+
+    func toModel(instanceId: UUID) -> GLProject {
+        GLProject(
+            id: id,
+            instanceId: instanceId,
+            pathWithNamespace: path_with_namespace,
+            name: name,
+            httpUrlToRepo: http_url_to_repo,
+            sshUrlToRepo: ssh_url_to_repo,
+            defaultBranch: default_branch,
+            lastActivityAt: last_activity_at,
+            webURL: web_url
+        )
+    }
+}
+
+struct UserDTO: Decodable {
+    let id: Int
+    let username: String
+    let name: String
+}

@@ -1,0 +1,49 @@
+name: GitLabMenu
+options:
+  bundleIdPrefix: dev.local.gitlabmenu
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    ENABLE_HARDENED_RUNTIME: NO
+    CODE_SIGN_STYLE: Automatic
+    CODE_SIGN_IDENTITY: "-"
+
+targets:
+  GitLabMenu:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/GitLabMenu
+    info:
+      path: Sources/GitLabMenu/Info.plist
+      properties:
+        LSUIElement: true
+        CFBundleDisplayName: GitLabMenu
+        CFBundleShortVersionString: "0.1.0"
+        NSHumanReadableCopyright: ""
+        GIT_COMMIT_HASH: dev
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.local.gitlabmenu
+        GENERATE_INFOPLIST_FILE: NO
+    postBuildScripts:
+      - name: Inject git commit hash
+        script: |
+          "${PROJECT_DIR}/Scripts/inject-commit.sh"
+        outputFiles: []
+        runOnlyWhenInstalling: false
+
+  GitLabMenuTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/GitLabMenuTests
+    dependencies:
+      - target: GitLabMenu
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
