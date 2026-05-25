@@ -21,7 +21,7 @@ targets:
     info:
       path: Sources/GitLabMenu/Info.plist
       properties:
-        LSUIElement: true
+        LSUIElement: false
         CFBundleDisplayName: GitLabMenu
         CFBundleShortVersionString: "0.1.0"
         NSHumanReadableCopyright: ""

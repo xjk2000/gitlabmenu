@@ -23,7 +23,7 @@
 	<key>GIT_COMMIT_HASH</key>
 	<string>dev</string>
 	<key>LSUIElement</key>
-	<true/>
+	<false/>
 	<key>NSHumanReadableCopyright</key>
 	<string></string>
 </dict>

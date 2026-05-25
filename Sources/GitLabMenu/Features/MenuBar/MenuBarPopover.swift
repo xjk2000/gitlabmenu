@@ -29,11 +29,34 @@ struct MenuBarPopover: View {
                 Spacer()
                 Button {
                     NSApp.activate(ignoringOtherApps: true)
+                    openWindow(id: "main")
+                } label: {
+                    Image(systemName: "macwindow")
+                }
+                .buttonStyle(.plain)
+                Button {
+                    NSApp.activate(ignoringOtherApps: true)
                     NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
                 } label: {
                     Image(systemName: "gearshape")
                 }
                 .buttonStyle(.plain)
+            }
+
+            if settings.config.instances.isEmpty {
+                Text(MainDashboardCopy.emptyProjectHint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button {
+                    NSApp.activate(ignoringOtherApps: true)
+                    openWindow(id: "main")
+                } label: {
+                    HStack {
+                        Image(systemName: "server.rack")
+                        Text(MainDashboardCopy.configureGitLabTitle)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
             }
 
             if !settings.config.instances.isEmpty {

@@ -11,6 +11,7 @@ DIST_DIR="$ROOT_DIR/../dist"
 APP_NAME="GitLabMenu.app"
 BUILT_APP="$DERIVED_DATA/Build/Products/$CONFIGURATION/$APP_NAME"
 DIST_APP="$DIST_DIR/$APP_NAME"
+PLIST_BUDDY="/usr/libexec/PlistBuddy"
 
 usage() {
   cat <<'USAGE'
@@ -64,6 +65,13 @@ xcodebuild \
 mkdir -p "$DIST_DIR"
 rm -rf "$DIST_APP"
 ditto "$BUILT_APP" "$DIST_APP"
+
+commit_hash="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+dist_info_plist="$DIST_APP/Contents/Info.plist"
+if [[ -f "$dist_info_plist" ]]; then
+  "$PLIST_BUDDY" -c "Set :GIT_COMMIT_HASH $commit_hash" "$dist_info_plist" 2>/dev/null || \
+    "$PLIST_BUDDY" -c "Add :GIT_COMMIT_HASH string $commit_hash" "$dist_info_plist"
+fi
 
 echo "Built app: $DIST_APP"
 

@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct GitLabMenuApp: App {
+    @NSApplicationDelegateAdaptor(AppLifecycleDelegate.self) private var appDelegate
     @State private var settings: SettingsStore
     @State private var projects = ProjectStore()
     @State private var cloneJobs = CloneJobStore()
@@ -24,6 +25,13 @@ struct GitLabMenuApp: App {
     }
 
     var body: some Scene {
+        WindowGroup("GitLabMenu", id: "main") {
+            MainDashboardWindow()
+                .environment(settings)
+                .environment(projects)
+                .environment(cloneJobs)
+        }
+
         MenuBarExtra("GitLabMenu", systemImage: "network") {
             MenuBarPopover(fatalLoadError: fatalLoadError)
                 .environment(settings)

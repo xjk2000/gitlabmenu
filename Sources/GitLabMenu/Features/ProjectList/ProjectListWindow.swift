@@ -27,6 +27,31 @@ struct ProjectListWindow: View {
             toolbar
             Divider()
             list
+                .overlay {
+                    if settings.config.instances.isEmpty {
+                        ContentUnavailableView(
+                            MainDashboardCopy.configureGitLabTitle,
+                            systemImage: "server.rack",
+                            description: Text(MainDashboardCopy.emptyProjectHint)
+                        )
+                    } else if let inst = currentInstance,
+                              let error = store.lastError[inst.id],
+                              !error.isEmpty {
+                        ContentUnavailableView(
+                            "项目列表加载失败",
+                            systemImage: "exclamationmark.triangle",
+                            description: Text(error)
+                        )
+                    } else if let inst = currentInstance,
+                              store.loading[inst.id] != true,
+                              projects.isEmpty {
+                        ContentUnavailableView(
+                            "还没有项目列表",
+                            systemImage: "tray.and.arrow.down",
+                            description: Text("点击“刷新列表”从当前 GitLab 实例拉取项目。")
+                        )
+                    }
+                }
             Divider()
             footer
         }
