@@ -71,6 +71,7 @@ dist_info_plist="$DIST_APP/Contents/Info.plist"
 if [[ -f "$dist_info_plist" ]]; then
   "$PLIST_BUDDY" -c "Set :GIT_COMMIT_HASH $commit_hash" "$dist_info_plist" 2>/dev/null || \
     "$PLIST_BUDDY" -c "Add :GIT_COMMIT_HASH string $commit_hash" "$dist_info_plist"
+  /usr/bin/codesign --force --sign - "$DIST_APP"
 fi
 
 echo "Built app: $DIST_APP"
