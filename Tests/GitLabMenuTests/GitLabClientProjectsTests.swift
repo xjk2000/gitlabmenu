@@ -59,6 +59,27 @@ final class GitLabClientProjectsTests: XCTestCase {
         XCTAssertEqual(call, 2)
     }
 
+    func testListMyProjectsParsesFractionalSecondLastActivityAt() async throws {
+        let client = makeClient { req in
+            let body = """
+            [{"id":1,"name":"p1","path_with_namespace":"g/p1",
+              "http_url_to_repo":"https://g.test/g/p1.git",
+              "ssh_url_to_repo":"git@g.test:g/p1.git",
+              "default_branch":"main",
+              "last_activity_at":"2026-05-25T07:12:34.567Z",
+              "web_url":"https://g.test/g/p1"}]
+            """.data(using: .utf8)!
+            return (HTTPURLResponse(url: req.url!, statusCode: 200,
+                                     httpVersion: nil, headerFields: nil)!,
+                    body)
+        }
+
+        let projects = try await client.listMyProjects()
+
+        XCTAssertEqual(projects.count, 1)
+        XCTAssertNotNil(projects[0].lastActivityAt)
+    }
+
     func testRetryOn5xx() async throws {
         var call = 0
         let client = makeClient { req in
