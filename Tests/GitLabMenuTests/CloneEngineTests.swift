@@ -19,10 +19,13 @@ actor FakeGitRunner: GitRunning {
     var stubs: [GitResult] = []
     func enqueue(_ result: GitResult) { stubs.append(result) }
 
-    func run(_ args: [String], cwd: URL?) async throws -> GitResult {
+    func run(_ args: [String], cwd: URL?, output: GitOutputCallback?) async throws -> GitResult {
         calls.append(args)
         guard !stubs.isEmpty else { return GitResult(exitCode: 0, stdout: "", stderr: "") }
-        return stubs.removeFirst()
+        let result = stubs.removeFirst()
+        output?(GitOutput(projectId: nil, stream: .stdout, message: result.stdout))
+        output?(GitOutput(projectId: nil, stream: .stderr, message: result.stderr))
+        return result
     }
 }
 
@@ -49,6 +52,15 @@ final class CloneEngineTests: XCTestCase {
         )
         return CloneJob(projects: projects, mode: mode,
                         rootDirectory: root, instance: inst)
+    }
+
+    private func prepareRepo(root: URL, path: String) throws -> URL {
+        let repo = root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(
+            at: repo.appendingPathComponent(".git"),
+            withIntermediateDirectories: true
+        )
+        return repo
     }
 
     func testSkipModeSkipsExistingRepo() async throws {
@@ -168,7 +180,7 @@ final class CloneEngineTests: XCTestCase {
         let called = await runner.calls
         XCTAssertEqual(called.count, 2)
         XCTAssertEqual(called[0].first, "clone")
-        let cloneURL = called[0][1]
+        let cloneURL = called[0][2]
         XCTAssertTrue(cloneURL.contains("oauth2:tk@"), "got: \(cloneURL)")
         XCTAssertEqual(Array(called[1].prefix(3)), ["remote", "set-url", "origin"])
         XCTAssertFalse(called[1].last!.contains("oauth2"), "set-url should not contain creds")
@@ -198,5 +210,198 @@ final class CloneEngineTests: XCTestCase {
         } else {
             XCTFail("expected failed")
         }
+    }
+
+    func testCloneStreamsSanitizedGitLogWithProjectId() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clone-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runner = FakeGitRunner()
+        await runner.enqueue(GitResult(
+            exitCode: 0,
+            stdout: "cloning https://oauth2:secret@g.test/x.git",
+            stderr: "Receiving objects: 42%"
+        ))
+        let engine = CloneEngine(runner: runner, maxConcurrent: 1, token: "secret",
+                                  stripTokenAfterClone: false)
+        let job = makeJob(mode: .pull, root: root,
+                          projects: [makeProject(6, "x")])
+        let logs = TestGitOutputCollector()
+
+        try await engine.execute(
+            job: job,
+            progress: { _, _ in },
+            output: { logs.append($0) }
+        )
+
+        let entries = logs.snapshot()
+        XCTAssertEqual(Set(entries.map(\.projectId)), [6])
+        XCTAssertTrue(entries.contains { $0.message.contains("Receiving objects") })
+        XCTAssertFalse(entries.contains { $0.message.contains("secret") }, "leaked token: \(entries)")
+    }
+
+    func testBranchSwitchUsesExistingTargetBranchWithoutFetch() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("branch-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = makeProject(10, "common/app")
+        try prepareRepo(root: root, path: project.pathWithNamespace)
+
+        let runner = FakeGitRunner()
+        await runner.enqueue(GitResult(exitCode: 0, stdout: "", stderr: "")) // status
+        await runner.enqueue(GitResult(exitCode: 0, stdout: "", stderr: "")) // show-ref target
+        await runner.enqueue(GitResult(exitCode: 0, stdout: "", stderr: "")) // switch
+        let engine = BranchSwitchEngine(runner: runner, maxConcurrent: 1)
+        let collector = TestProgressCollector()
+
+        await engine.execute(
+            projects: [project],
+            rootDirectory: root,
+            targetBranch: "feature/x",
+            baseBranches: [project.id: "master"],
+            dirtyPolicy: .skip,
+            progress: { id, state in collector.record(id, state) }
+        )
+
+        XCTAssertEqual(collector.snapshot()[project.id], .succeeded)
+        let calls = await runner.calls
+        XCTAssertEqual(calls.map(\.first), ["status", "show-ref", "switch"])
+        XCTAssertEqual(calls[2], ["switch", "feature/x"])
+    }
+
+    func testBranchSwitchCreatesMissingTargetFromRemoteBaseBranch() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("branch-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = makeProject(11, "common/api")
+        try prepareRepo(root: root, path: project.pathWithNamespace)
+
+        let runner = FakeGitRunner()
+        await runner.enqueue(GitResult(exitCode: 0, stdout: "", stderr: "")) // status
+        await runner.enqueue(GitResult(exitCode: 1, stdout: "", stderr: "")) // show-ref target missing
+        await runner.enqueue(GitResult(exitCode: 0, stdout: "", stderr: "")) // fetch
+        await runner.enqueue(GitResult(exitCode: 0, stdout: "hash", stderr: "")) // origin/master exists
+        await runner.enqueue(GitResult(exitCode: 0, stdout: "", stderr: "")) // switch -c
+        let engine = BranchSwitchEngine(runner: runner, maxConcurrent: 1)
+        let collector = TestProgressCollector()
+
+        await engine.execute(
+            projects: [project],
+            rootDirectory: root,
+            targetBranch: "feature/new",
+            baseBranches: [project.id: "master"],
+            dirtyPolicy: .skip,
+            progress: { id, state in collector.record(id, state) }
+        )
+
+        XCTAssertEqual(collector.snapshot()[project.id], .succeeded)
+        let calls = await runner.calls
+        XCTAssertEqual(calls.map(\.first), ["status", "show-ref", "fetch", "rev-parse", "switch"])
+        XCTAssertEqual(calls[4], ["switch", "-c", "feature/new", "origin/master"])
+    }
+
+    func testBranchSwitchSkipsDirtyRepoWhenPolicyIsSkip() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("branch-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = makeProject(12, "common/dirty")
+        try prepareRepo(root: root, path: project.pathWithNamespace)
+
+        let runner = FakeGitRunner()
+        await runner.enqueue(GitResult(exitCode: 0, stdout: " M file.txt", stderr: "")) // status
+        let engine = BranchSwitchEngine(runner: runner, maxConcurrent: 1)
+        let collector = TestProgressCollector()
+
+        await engine.execute(
+            projects: [project],
+            rootDirectory: root,
+            targetBranch: "feature/new",
+            baseBranches: [project.id: "master"],
+            dirtyPolicy: .skip,
+            progress: { id, state in collector.record(id, state) }
+        )
+
+        XCTAssertEqual(collector.snapshot()[project.id], .skipped)
+        let calls = await runner.calls
+        XCTAssertEqual(calls.map(\.first), ["status"])
+    }
+
+    func testBranchSwitchStashesDirtyRepoBeforeContinuing() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("branch-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = makeProject(13, "common/stash")
+        try prepareRepo(root: root, path: project.pathWithNamespace)
+
+        let runner = FakeGitRunner()
+        await runner.enqueue(GitResult(exitCode: 0, stdout: " M file.txt", stderr: "")) // status
+        await runner.enqueue(GitResult(exitCode: 0, stdout: "Saved working directory", stderr: "")) // stash
+        await runner.enqueue(GitResult(exitCode: 0, stdout: "", stderr: "")) // show-ref target exists
+        await runner.enqueue(GitResult(exitCode: 0, stdout: "", stderr: "")) // switch
+        let engine = BranchSwitchEngine(runner: runner, maxConcurrent: 1)
+        let collector = TestProgressCollector()
+
+        await engine.execute(
+            projects: [project],
+            rootDirectory: root,
+            targetBranch: "feature/new",
+            baseBranches: [project.id: "master"],
+            dirtyPolicy: .stash,
+            progress: { id, state in collector.record(id, state) }
+        )
+
+        XCTAssertEqual(collector.snapshot()[project.id], .succeeded)
+        let calls = await runner.calls
+        XCTAssertEqual(calls.map(\.first), ["status", "stash", "show-ref", "switch"])
+        XCTAssertEqual(Array(calls[1].prefix(4)), ["stash", "push", "-u", "-m"])
+    }
+
+    func testBranchSwitchDiscardsDirtyRepoBeforeContinuing() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("branch-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = makeProject(14, "common/discard")
+        try prepareRepo(root: root, path: project.pathWithNamespace)
+
+        let runner = FakeGitRunner()
+        await runner.enqueue(GitResult(exitCode: 0, stdout: " M file.txt", stderr: "")) // status
+        await runner.enqueue(GitResult(exitCode: 0, stdout: "", stderr: "")) // reset
+        await runner.enqueue(GitResult(exitCode: 0, stdout: "", stderr: "")) // clean
+        await runner.enqueue(GitResult(exitCode: 0, stdout: "", stderr: "")) // show-ref target exists
+        await runner.enqueue(GitResult(exitCode: 0, stdout: "", stderr: "")) // switch
+        let engine = BranchSwitchEngine(runner: runner, maxConcurrent: 1)
+        let collector = TestProgressCollector()
+
+        await engine.execute(
+            projects: [project],
+            rootDirectory: root,
+            targetBranch: "feature/new",
+            baseBranches: [project.id: "master"],
+            dirtyPolicy: .discard,
+            progress: { id, state in collector.record(id, state) }
+        )
+
+        XCTAssertEqual(collector.snapshot()[project.id], .succeeded)
+        let calls = await runner.calls
+        XCTAssertEqual(calls.map(\.first), ["status", "reset", "clean", "show-ref", "switch"])
+        XCTAssertEqual(calls[1], ["reset", "--hard"])
+        XCTAssertEqual(calls[2], ["clean", "-fd"])
+    }
+}
+
+private final class TestGitOutputCollector: @unchecked Sendable {
+    private var entries: [GitOutput] = []
+    private let lock = NSLock()
+
+    func append(_ entry: GitOutput) {
+        lock.lock()
+        entries.append(entry)
+        lock.unlock()
+    }
+
+    func snapshot() -> [GitOutput] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries
     }
 }

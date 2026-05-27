@@ -7,7 +7,7 @@ struct CloneProgressSheet: View {
     var body: some View {
         VStack(alignment: .leading) {
             HStack {
-                Text("同步进度").font(.headline)
+                Text(store.currentJob?.title ?? "操作进度").font(.headline)
                 Spacer()
                 let s = store.summary
                 Text("成功 \(s.success)  失败 \(s.failed)  跳过 \(s.skipped)")
@@ -22,10 +22,17 @@ struct CloneProgressSheet: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 4) {
                     ForEach(store.currentJob?.projects ?? []) { p in
-                        HStack(alignment: .top) {
+                        HStack(alignment: .top, spacing: 8) {
                             Text(icon(for: store.progress[p.id]))
-                            VStack(alignment: .leading) {
-                                Text(p.pathWithNamespace).font(.body)
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(p.pathWithNamespace).font(.body)
+                                    if store.progress[p.id] == .running {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .scaleEffect(0.7)
+                                    }
+                                }
                                 if case .failed(_) = store.progress[p.id],
                                    let err = store.errors[p.id] {
                                     Text(err)
@@ -33,19 +40,41 @@ struct CloneProgressSheet: View {
                                         .foregroundStyle(.red)
                                         .lineLimit(3)
                                 }
+                                let entries = Array((store.logs[p.id] ?? []).suffix(5))
+                                if !entries.isEmpty {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        ForEach(Array(entries.enumerated()), id: \.offset) { _, entry in
+                                            Text(logLine(entry))
+                                                .font(.system(.caption2, design: .monospaced))
+                                                .foregroundStyle(entry.stream == .stderr ? .orange : .secondary)
+                                                .lineLimit(2)
+                                                .textSelection(.enabled)
+                                        }
+                                    }
+                                    .padding(.top, 2)
+                                }
                             }
+                            Spacer()
                         }
+                        .padding(.vertical, 3)
                     }
                 }
             }
             .frame(minHeight: 200)
 
             HStack {
+                if store.isRunning {
+                    Button(role: .destructive) {
+                        store.cancel()
+                    } label: {
+                        Text(store.isCancelling ? "取消中…" : (store.currentJob?.cancelTitle ?? "取消操作"))
+                    }
+                    .disabled(store.isCancelling)
+                }
                 Spacer()
-                Button(store.isRunning ? "运行中…" : "关闭") {
+                Button("关闭") {
                     dismiss()
                 }
-                .disabled(store.isRunning)
                 .keyboardShortcut(.defaultAction)
             }
         }
@@ -70,5 +99,10 @@ struct CloneProgressSheet: View {
         case .running:   return "⏳"
         case .pending, nil: return "•"
         }
+    }
+
+    private func logLine(_ entry: GitOutput) -> String {
+        let prefix = entry.stream == .stderr ? "err" : "out"
+        return "[\(prefix)] \(entry.message)"
     }
 }

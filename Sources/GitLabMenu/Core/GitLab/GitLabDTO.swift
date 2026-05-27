@@ -31,3 +31,34 @@ struct UserDTO: Decodable {
     let username: String
     let name: String
 }
+
+struct PipelineDTO: Decodable {
+    let id: Int?
+    let ref: String?
+    let status: String
+    let web_url: URL?
+    let created_at: Date?
+    let updated_at: Date?
+    let started_at: Date?
+    let finished_at: Date?
+    let duration: Int?
+
+    func toModel(fallbackRef: String? = nil) -> PipelineResult {
+        PipelineResult(
+            status: PipelineStatus(rawValue: status) ?? .unknown,
+            webURL: web_url,
+            updatedAt: updated_at,
+            startedAt: started_at ?? created_at ?? updated_at,
+            ref: ref ?? fallbackRef
+        )
+    }
+}
+
+struct BranchDTO: Decodable {
+    let name: String
+}
+
+struct GLBranch: Identifiable, Equatable {
+    var id: String { name }
+    let name: String
+}

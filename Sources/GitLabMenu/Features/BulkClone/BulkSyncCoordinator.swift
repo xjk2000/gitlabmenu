@@ -36,12 +36,68 @@ struct BulkSyncCoordinator {
             token: token,
             stripTokenAfterClone: cloneCfg.stripTokenAfterClone
         )
-        Task.detached(priority: .userInitiated) { [jobs] in
-            try? await engine.execute(job: job) { id, state in
-                Task { @MainActor in jobs.update(projectId: id, state: state) }
-            }
+        let task = Task.detached(priority: .userInitiated) { [jobs] in
+            try? await engine.execute(
+                job: job,
+                progress: { id, state in
+                    Task { @MainActor in jobs.update(projectId: id, state: state) }
+                },
+                output: { entry in
+                    Task { @MainActor in jobs.appendLog(entry) }
+                }
+            )
             await MainActor.run { jobs.finish() }
         }
+        jobs.setTask(task)
+        return true
+    }
+}
+
+@MainActor
+struct BulkBranchSwitchCoordinator {
+    let settings: SettingsStore
+    let jobs: CloneJobStore
+
+    @discardableResult
+    func switchBranches(in instance: GitLabInstance,
+                        projectsToSwitch: [GLProject],
+                        targetBranch: String,
+                        baseBranches: [Int: String],
+                        dirtyPolicy: DirtyWorktreePolicy) async -> Bool {
+        let target = targetBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !projectsToSwitch.isEmpty, !target.isEmpty else { return false }
+
+        let job = CloneJob(
+            projects: projectsToSwitch,
+            mode: .pull,
+            rootDirectory: instance.defaultCloneRoot,
+            instance: instance,
+            title: "切分支进度",
+            cancelTitle: "取消切分支"
+        )
+        jobs.reset(job: job)
+
+        let engine = BranchSwitchEngine(
+            runner: GitRunner(),
+            maxConcurrent: settings.config.clone.maxConcurrency
+        )
+        let task = Task.detached(priority: .userInitiated) { [jobs] in
+            await engine.execute(
+                projects: projectsToSwitch,
+                rootDirectory: instance.defaultCloneRoot,
+                targetBranch: target,
+                baseBranches: baseBranches,
+                dirtyPolicy: dirtyPolicy,
+                progress: { id, state in
+                    Task { @MainActor in jobs.update(projectId: id, state: state) }
+                },
+                output: { entry in
+                    Task { @MainActor in jobs.appendLog(entry) }
+                }
+            )
+            await MainActor.run { jobs.finish() }
+        }
+        jobs.setTask(task)
         return true
     }
 }

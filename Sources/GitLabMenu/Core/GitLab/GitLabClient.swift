@@ -67,6 +67,104 @@ actor GitLabClient {
         return dtos.map { $0.toModel(instanceId: instance.id) }
     }
 
+    func latestPipeline(projectId: Int, branch: String) async throws -> PipelineResult {
+        let url = apiURL(path: "projects/\(projectId)/pipelines", query: [
+            URLQueryItem(name: "ref", value: branch),
+            URLQueryItem(name: "per_page", value: "1"),
+            URLQueryItem(name: "order_by", value: "id"),
+            URLQueryItem(name: "sort", value: "desc")
+        ])
+        let (data, _) = try await sendWithRetry(makeRequest(url: url))
+        do {
+            let dtos = try decoder.decode([PipelineDTO].self, from: data)
+            return dtos.first?.toModel(fallbackRef: branch) ?? PipelineResult(
+                status: .unknown,
+                webURL: nil,
+                updatedAt: nil
+            )
+        } catch {
+            throw GitLabError.decoding(error)
+        }
+    }
+
+    func currentOrLatestPipeline(projectId: Int, selector: BranchSelector, limit: Int = 100) async throws -> PipelineResult {
+        let perPage = max(1, min(limit, 100))
+        var query = [
+            URLQueryItem(name: "per_page", value: "\(perPage)"),
+            URLQueryItem(name: "order_by", value: "id"),
+            URLQueryItem(name: "sort", value: "desc")
+        ]
+        var fallbackRef: String?
+        if case .fixed(let branch) = selector {
+            query.insert(URLQueryItem(name: "ref", value: branch), at: 0)
+            fallbackRef = branch
+        }
+
+        let url = apiURL(path: "projects/\(projectId)/pipelines", query: query)
+        let (data, _) = try await sendWithRetry(makeRequest(url: url))
+        let dtos: [PipelineDTO]
+        do {
+            dtos = try decoder.decode([PipelineDTO].self, from: data)
+        } catch {
+            throw GitLabError.decoding(error)
+        }
+
+        let matching = try dtos.filter { dto in
+            try matchesPipeline(dto, selector: selector, fallbackRef: fallbackRef)
+        }
+        guard let selected = matching.first(where: { Self.isActivePipelineStatus($0.status) }) ?? matching.first else {
+            return PipelineResult(status: .unknown, webURL: nil, updatedAt: nil, ref: fallbackRef)
+        }
+        return selected.toModel(fallbackRef: fallbackRef)
+    }
+
+    func recentSuccessDurations(projectId: Int, branch: String, limit: Int = 5) async throws -> [TimeInterval] {
+        let perPage = max(1, min(limit, 20))
+        let url = apiURL(path: "projects/\(projectId)/pipelines", query: [
+            URLQueryItem(name: "ref", value: branch),
+            URLQueryItem(name: "status", value: "success"),
+            URLQueryItem(name: "per_page", value: "\(perPage)"),
+            URLQueryItem(name: "order_by", value: "id"),
+            URLQueryItem(name: "sort", value: "desc")
+        ])
+        let (data, _) = try await sendWithRetry(makeRequest(url: url))
+        let dtos: [PipelineDTO]
+        do {
+            dtos = try decoder.decode([PipelineDTO].self, from: data)
+        } catch {
+            throw GitLabError.decoding(error)
+        }
+
+        return await withTaskGroup(of: TimeInterval?.self) { group in
+            for pipeline in dtos {
+                guard let id = pipeline.id else { continue }
+                group.addTask {
+                    await self.pipelineDuration(projectId: projectId, pipelineId: id)
+                }
+            }
+            var durations: [TimeInterval] = []
+            for await duration in group {
+                if let duration { durations.append(duration) }
+            }
+            return durations
+        }
+    }
+
+    func listBranches(projectId: Int, search: String? = nil) async throws -> [GLBranch] {
+        var query = [URLQueryItem(name: "per_page", value: "100")]
+        if let search, !search.isEmpty {
+            query.append(URLQueryItem(name: "search", value: search))
+        }
+        let url = apiURL(path: "projects/\(projectId)/repository/branches", query: query)
+        let (data, _) = try await sendWithRetry(makeRequest(url: url))
+        do {
+            return try decoder.decode([BranchDTO].self, from: data)
+                .map { GLBranch(name: $0.name) }
+        } catch {
+            throw GitLabError.decoding(error)
+        }
+    }
+
     // MARK: - Pagination
 
     private func fetchAllPages<T: Decodable>(starting url: URL) async throws -> [T] {
@@ -126,6 +224,45 @@ actor GitLabClient {
         r.setValue(token, forHTTPHeaderField: "PRIVATE-TOKEN")
         r.setValue("application/json", forHTTPHeaderField: "Accept")
         return r
+    }
+
+    private func pipelineDuration(projectId: Int, pipelineId: Int) async -> TimeInterval? {
+        let url = apiURL(path: "projects/\(projectId)/pipelines/\(pipelineId)")
+        do {
+            let (data, _) = try await sendWithRetry(makeRequest(url: url))
+            let dto = try decoder.decode(PipelineDTO.self, from: data)
+            if let duration = dto.duration, duration > 0 {
+                return TimeInterval(duration)
+            }
+            guard let started = dto.started_at,
+                  let finished = dto.finished_at else { return nil }
+            let value = finished.timeIntervalSince(started)
+            return value > 0 ? value : nil
+        } catch {
+            return nil
+        }
+    }
+
+    private func matchesPipeline(_ dto: PipelineDTO, selector: BranchSelector, fallbackRef: String?) throws -> Bool {
+        let ref = dto.ref ?? fallbackRef
+        switch selector {
+        case .fixed(let branch):
+            return ref == branch
+        case .rule, .regex:
+            guard let ref, let pattern = selector.compiledRegex else { return false }
+            let regex = try NSRegularExpression(pattern: pattern)
+            let range = NSRange(ref.startIndex..<ref.endIndex, in: ref)
+            return regex.firstMatch(in: ref, range: range) != nil
+        }
+    }
+
+    private static func isActivePipelineStatus(_ rawStatus: String) -> Bool {
+        switch PipelineStatus(rawValue: rawStatus) ?? .unknown {
+        case .created, .waitingForResource, .preparing, .pending, .running:
+            return true
+        case .success, .failed, .canceled, .skipped, .manual, .scheduled, .unknown:
+            return false
+        }
     }
 
     func sendOnce(_ req: URLRequest) async throws -> (Data, HTTPURLResponse) {

@@ -38,6 +38,7 @@ final class SettingsStore {
 
     func removeInstance(id: UUID) throws {
         config.instances.removeAll { $0.id == id }
+        config.monitor.targets.removeAll { $0.instanceId == id }
         try keychain.remove(id.uuidString)
         try saveConfig()
         if currentInstanceId == id { currentInstanceId = config.instances.first?.id }
@@ -47,6 +48,46 @@ final class SettingsStore {
 
     func updateCloneSettings(_ s: CloneSettings) throws {
         config.clone = s
+        try saveConfig()
+    }
+
+    // MARK: - Monitor Settings
+
+    func updateMonitorSettings(_ s: MonitorSettings) throws {
+        config.monitor = s
+        try saveConfig()
+    }
+
+    func upsertMonitorTarget(project: GLProject, branch: String) throws {
+        config.monitor.upsert(project: project, branch: branch)
+        try saveConfig()
+    }
+
+    func upsertMonitorTarget(project: GLProject, branches: [String]) throws {
+        config.monitor.upsert(project: project, branches: branches)
+        try saveConfig()
+    }
+
+    func upsertMonitorTarget(project: GLProject, watches: [MonitorBranchWatch]) throws {
+        config.monitor.upsert(project: project, watches: watches)
+        try saveConfig()
+    }
+
+    func updateMonitorTarget(_ target: MonitorTarget) throws {
+        guard let index = config.monitor.targets.firstIndex(where: { $0.id == target.id }) else {
+            return
+        }
+        if target.watches.isEmpty {
+            config.monitor.targets.remove(at: index)
+            try saveConfig()
+            return
+        }
+        config.monitor.targets[index] = target
+        try saveConfig()
+    }
+
+    func removeMonitorTarget(id: String) throws {
+        config.monitor.targets.removeAll { $0.id == id }
         try saveConfig()
     }
 

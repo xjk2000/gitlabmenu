@@ -45,4 +45,28 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(store.config.instances.count, 0)
         XCTAssertNil(try keychain.get(inst.id.uuidString))
     }
+
+    func testUpsertMonitorTargetPersistsBranch() throws {
+        let store = try SettingsStore(configFile: configFile, keychain: keychain)
+        let inst = GitLabInstance.placeholder
+        let project = GLProject(
+            id: 42,
+            instanceId: inst.id,
+            pathWithNamespace: "group/app",
+            name: "app",
+            httpUrlToRepo: URL(string: "https://gitlab.example.com/group/app.git")!,
+            sshUrlToRepo: URL(string: "git@gitlab.example.com:group/app.git")!,
+            defaultBranch: "main",
+            lastActivityAt: nil,
+            webURL: URL(string: "https://gitlab.example.com/group/app")!
+        )
+
+        try store.addInstance(inst, token: "tk-1")
+        try store.upsertMonitorTarget(project: project, branch: "release")
+
+        XCTAssertEqual(store.config.monitor.targets.first?.branch, "release")
+        let reloaded = try SettingsStore(configFile: configFile, keychain: keychain)
+        XCTAssertEqual(reloaded.config.monitor.targets.first?.pathWithNamespace, "group/app")
+        XCTAssertEqual(reloaded.config.monitor.targets.first?.branch, "release")
+    }
 }

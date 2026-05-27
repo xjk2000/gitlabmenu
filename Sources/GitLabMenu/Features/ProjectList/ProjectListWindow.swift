@@ -8,6 +8,14 @@ struct ProjectListWindow: View {
     @State private var currentInstanceId: UUID?
     @State private var showProgress: Bool = false
     @State private var pendingReclone: Bool = false
+    @State private var pendingBranchSwitch: Bool = false
+    @State private var pendingDiscardBranchSwitch: Bool = false
+    @State private var pendingMonitorProject: GLProject?
+    @State private var monitorWatchesDraft: [MonitorBranchWatch] = []
+    @State private var branchSwitchTarget: String = ""
+    @State private var branchSwitchBaseDrafts: [Int: String] = [:]
+    @State private var branchSwitchDirtyPolicy: DirtyWorktreePolicy = .skip
+    @State private var monitorMessage: String?
 
     var currentInstance: GitLabInstance? {
         guard let id = currentInstanceId
@@ -20,6 +28,10 @@ struct ProjectListWindow: View {
     var projects: [GLProject] {
         guard let id = currentInstance?.id else { return [] }
         return store.projects(for: id)
+    }
+
+    private var selectedProjects: [GLProject] {
+        projects.filter { vm.selectedIds.contains($0.id) }
     }
 
     var body: some View {
@@ -62,6 +74,24 @@ struct ProjectListWindow: View {
             CloneProgressSheet()
                 .environment(jobs)
         }
+        .sheet(isPresented: $pendingBranchSwitch) {
+            BranchSwitchSheet(
+                projects: selectedProjects,
+                targetBranch: $branchSwitchTarget,
+                baseBranches: $branchSwitchBaseDrafts,
+                dirtyPolicy: $branchSwitchDirtyPolicy,
+                onCancel: { pendingBranchSwitch = false },
+                onRun: { triggerBranchSwitchFromSheet() }
+            )
+        }
+        .sheet(item: $pendingMonitorProject) { project in
+            MonitorBranchSheet(
+                project: project,
+                watches: $monitorWatchesDraft,
+                onCancel: { pendingMonitorProject = nil },
+                onSave: { saveMonitor(project) }
+            )
+        }
         .alert("确定要强制重新克隆吗?",
                isPresented: $pendingReclone,
                actions: {
@@ -71,6 +101,15 @@ struct ProjectListWindow: View {
                message: {
                    let count = vm.selectedIds.count
                    Text("将删除 \(count) 个本地目录(若存在)后重新 clone。此操作不可恢复。")
+               })
+        .alert("确定丢弃所有未提交改动并继续吗?",
+               isPresented: $pendingDiscardBranchSwitch,
+               actions: {
+                   Button("取消", role: .cancel) {}
+                   Button("丢弃并继续", role: .destructive) { runBranchSwitch() }
+               },
+               message: {
+                   Text("会对存在未提交改动的仓库执行 git reset --hard 和 git clean -fd，未提交改动不可恢复。")
                })
     }
 
@@ -144,6 +183,7 @@ struct ProjectListWindow: View {
                     } else {
                         Text("⚠ 未克隆").foregroundStyle(.orange).font(.caption)
                     }
+                    monitorControl(for: project)
                 }
             }
         }
@@ -159,6 +199,15 @@ struct ProjectListWindow: View {
             .pickerStyle(.segmented)
             .frame(maxWidth: 360)
             Spacer()
+            if let monitorMessage {
+                Text(monitorMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Button("批量切分支…") {
+                configureBranchSwitch()
+            }
+            .disabled(vm.selectedIds.isEmpty || jobs.isRunning || currentInstance == nil)
             Button("对选中项执行同步 →") {
                 triggerSync()
             }
@@ -176,6 +225,90 @@ struct ProjectListWindow: View {
         Task { await reload() }
     }
 
+    private func monitorControl(for project: GLProject) -> some View {
+        let target = monitorTarget(for: project)
+        return HStack(spacing: 6) {
+            if let target {
+                Text(target.roleSummary.isEmpty ? target.normalizedBranches.joined(separator: ", ") : target.roleSummary)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: true, vertical: true)
+            }
+            Button {
+                configureMonitor(project)
+            } label: {
+                Label(target == nil ? "观测" : "更新观测", systemImage: "eye")
+            }
+            .buttonStyle(.borderless)
+        }
+    }
+
+    private func monitorTarget(for project: GLProject) -> MonitorTarget? {
+        let targetId = "\(project.instanceId.uuidString):\(project.id)"
+        return settings.config.monitor.targets.first { $0.id == targetId }
+    }
+
+    private func defaultBaseBranch(for project: GLProject) -> String {
+        if let selector = monitorTarget(for: project)?.productionWatch?.selector,
+           case .fixed(let branch) = selector {
+            let trimmed = branch.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return project.defaultBranch ?? "main"
+    }
+
+    private func configureMonitor(_ project: GLProject) {
+        if let existing = monitorTarget(for: project)?.watches {
+            monitorWatchesDraft = sortedMonitorWatches(existing)
+        } else {
+            monitorWatchesDraft = [
+                MonitorBranchWatch(
+                    selector: .fixed(project.defaultBranch ?? "main"),
+                    role: .production
+                )
+            ]
+        }
+        pendingMonitorProject = project
+    }
+
+    private func saveMonitor(_ project: GLProject) {
+        let watches = sanitizedMonitorWatches(monitorWatchesDraft)
+        do {
+            if watches.isEmpty {
+                if let target = monitorTarget(for: project) {
+                    try settings.removeMonitorTarget(id: target.id)
+                }
+                monitorMessage = "已关闭 \(project.pathWithNamespace) 的 CI/CD 观测"
+            } else {
+                try settings.upsertMonitorTarget(project: project, watches: watches)
+                let label = watches
+                    .map { "\($0.role.displayName): \($0.selector.displayHint)" }
+                    .joined(separator: ", ")
+                monitorMessage = "已观测 \(project.pathWithNamespace) @ \(label)"
+            }
+            pendingMonitorProject = nil
+        } catch {
+            monitorMessage = error.localizedDescription
+        }
+    }
+
+    private func sanitizedMonitorWatches(_ source: [MonitorBranchWatch]) -> [MonitorBranchWatch] {
+        sortedMonitorWatches(source).filter { !$0.selector.displayHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    private func sortedMonitorWatches(_ source: [MonitorBranchWatch]) -> [MonitorBranchWatch] {
+        let roleOrder: [MonitorBranchRole: Int] = [
+            .production: 0,
+            .testing: 1,
+            .custom: 2
+        ]
+        return source.sorted {
+            (roleOrder[$0.role] ?? 9, $0.id.uuidString) <
+                (roleOrder[$1.role] ?? 9, $1.id.uuidString)
+        }
+    }
+
     @MainActor
     private func reload() async {
         guard let inst = currentInstance,
@@ -189,7 +322,7 @@ struct ProjectListWindow: View {
     private func triggerSync() {
         guard let inst = currentInstance,
               settings.token(for: inst.id) != nil else { return }
-        let chosen = projects.filter { vm.selectedIds.contains($0.id) }
+        let chosen = selectedProjects
         guard !chosen.isEmpty else { return }
         if vm.mode == .reclone {
             pendingReclone = true
@@ -200,12 +333,420 @@ struct ProjectListWindow: View {
 
     private func runJob() {
         guard let inst = currentInstance else { return }
-        let chosen = projects.filter { vm.selectedIds.contains($0.id) }
+        let chosen = selectedProjects
         guard !chosen.isEmpty else { return }
         showProgress = true
         let coord = BulkSyncCoordinator(
             settings: settings, projects: store, jobs: jobs
         )
         Task { await coord.sync(in: inst, mode: vm.mode, projectsToSync: chosen) }
+    }
+
+    // MARK: - Branch switch
+
+    private func configureBranchSwitch() {
+        let chosen = selectedProjects
+        guard !chosen.isEmpty else { return }
+        branchSwitchBaseDrafts = Dictionary(uniqueKeysWithValues:
+            chosen.map { ($0.id, defaultBaseBranch(for: $0)) }
+        )
+        if branchSwitchTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            branchSwitchTarget = "feature/"
+        }
+        branchSwitchDirtyPolicy = .skip
+        pendingBranchSwitch = true
+    }
+
+    private func triggerBranchSwitchFromSheet() {
+        if branchSwitchDirtyPolicy == .discard {
+            pendingDiscardBranchSwitch = true
+        } else {
+            runBranchSwitch()
+        }
+    }
+
+    private func runBranchSwitch() {
+        guard let inst = currentInstance else { return }
+        let chosen = selectedProjects
+        guard !chosen.isEmpty else { return }
+        pendingBranchSwitch = false
+        showProgress = true
+        let coord = BulkBranchSwitchCoordinator(settings: settings, jobs: jobs)
+        Task {
+            await coord.switchBranches(
+                in: inst,
+                projectsToSwitch: chosen,
+                targetBranch: branchSwitchTarget,
+                baseBranches: branchSwitchBaseDrafts,
+                dirtyPolicy: branchSwitchDirtyPolicy
+            )
+        }
+    }
+}
+
+private struct BranchSwitchSheet: View {
+    let projects: [GLProject]
+    @Binding var targetBranch: String
+    @Binding var baseBranches: [Int: String]
+    @Binding var dirtyPolicy: DirtyWorktreePolicy
+    let onCancel: () -> Void
+    let onRun: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("批量切分支")
+                .font(.headline)
+
+            Form {
+                TextField("目标分支", text: $targetBranch)
+                    .textFieldStyle(.roundedBorder)
+
+                Picker("未提交改动", selection: $dirtyPolicy) {
+                    ForEach(DirtyWorktreePolicy.allCases) { policy in
+                        Text(policy.displayName).tag(policy)
+                    }
+                }
+
+                Text(dirtyPolicy.warningText)
+                    .font(.caption)
+                    .foregroundStyle(dirtyPolicy == .discard ? .red : .secondary)
+            }
+            .frame(height: 112)
+
+            Text("基准分支")
+                .font(.subheadline.weight(.semibold))
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(projects) { project in
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(project.pathWithNamespace)
+                                    .font(.body)
+                                    .lineLimit(1)
+                                Text("将从 origin/\(baseBranches[project.id] ?? project.defaultBranch ?? "main") 新建目标分支")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            TextField("基准分支", text: Binding(
+                                get: { baseBranches[project.id] ?? project.defaultBranch ?? "main" },
+                                set: { baseBranches[project.id] = $0 }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 180)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+            .frame(minHeight: 180)
+
+            HStack {
+                Text("已选 \(projects.count) 个项目")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("取消") { onCancel() }
+                Button("开始切分支") { onRun() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(targetBranch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(18)
+        .frame(width: 640)
+        .frame(minHeight: 420)
+    }
+}
+
+private struct MonitorBranchSheet: View {
+    let project: GLProject
+    @Binding var watches: [MonitorBranchWatch]
+    let onCancel: () -> Void
+    let onSave: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("配置观测分支")
+                .font(.headline)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(project.pathWithNamespace)
+                    .font(.body)
+                Text(project.webURL.absoluteString)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                BranchRoleEditor(
+                    title: MonitorBranchRole.production.displayName,
+                    isEnabled: enabledBinding(
+                        role: .production,
+                        fallback: .fixed(project.defaultBranch ?? "main")
+                    ),
+                    selector: selectorBinding(
+                        role: .production,
+                        fallback: .fixed(project.defaultBranch ?? "main")
+                    ),
+                    ciSelector: ciSelectorBinding(
+                        role: .production,
+                        fallback: .rule(prefix: "release", separator: "-", format: .yyyymmddWithTail)
+                    ),
+                    ciSelectorEnabled: ciSelectorEnabledBinding(
+                        role: .production,
+                        fallback: .rule(prefix: "release", separator: "-", format: .yyyymmddWithTail)
+                    )
+                )
+
+                BranchRoleEditor(
+                    title: MonitorBranchRole.testing.displayName,
+                    isEnabled: enabledBinding(
+                        role: .testing,
+                        fallback: .rule(prefix: "test", separator: "", format: .yyyymmdd)
+                    ),
+                    selector: selectorBinding(
+                        role: .testing,
+                        fallback: .rule(prefix: "test", separator: "", format: .yyyymmdd)
+                    ),
+                    ciSelector: ciSelectorBinding(
+                        role: .testing,
+                        fallback: .rule(prefix: "test", separator: "", format: .yyyymmdd)
+                    ),
+                    ciSelectorEnabled: ciSelectorEnabledBinding(
+                        role: .testing,
+                        fallback: .rule(prefix: "test", separator: "", format: .yyyymmdd)
+                    )
+                )
+
+                ForEach($watches) { $watch in
+                    if watch.role == .custom {
+                        HStack(alignment: .top, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(MonitorBranchRole.custom.displayName)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                BranchSelectorEditor(selector: $watch.selector)
+                            }
+
+                            Button {
+                                watches.removeAll { $0.id == watch.id }
+                            } label: {
+                                Image(systemName: "minus.circle")
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                Button {
+                    watches.append(MonitorBranchWatch(selector: .fixed(project.defaultBranch ?? "main"), role: .custom))
+                } label: {
+                    Label("添加其他观测分支", systemImage: "plus.circle")
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button("取消") {
+                    onCancel()
+                }
+                Button("保存观测") {
+                    onSave()
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(18)
+        .frame(width: 520)
+    }
+
+    private func enabledBinding(role: MonitorBranchRole, fallback: BranchSelector) -> Binding<Bool> {
+        Binding(
+            get: {
+                watches.contains { $0.role == role }
+            },
+            set: { isEnabled in
+                if isEnabled {
+                    if !watches.contains(where: { $0.role == role }) {
+                        watches.append(MonitorBranchWatch(selector: fallback, role: role))
+                    }
+                } else {
+                    watches.removeAll { $0.role == role }
+                }
+            }
+        )
+    }
+
+    private func selectorBinding(role: MonitorBranchRole, fallback: BranchSelector) -> Binding<BranchSelector> {
+        Binding(
+            get: {
+                watches.first(where: { $0.role == role })?.selector ?? fallback
+            },
+            set: { newSelector in
+                if let index = watches.firstIndex(where: { $0.role == role }) {
+                    watches[index].selector = newSelector
+                } else {
+                    watches.append(MonitorBranchWatch(selector: newSelector, role: role))
+                }
+            }
+        )
+    }
+
+    private func ciSelectorBinding(role: MonitorBranchRole, fallback: BranchSelector) -> Binding<BranchSelector> {
+        Binding(
+            get: {
+                watches.first(where: { $0.role == role })?.ciSelector ?? fallback
+            },
+            set: { newSelector in
+                if let index = watches.firstIndex(where: { $0.role == role }) {
+                    watches[index].ciSelector = newSelector
+                }
+            }
+        )
+    }
+
+    private func ciSelectorEnabledBinding(role: MonitorBranchRole, fallback: BranchSelector) -> Binding<Bool> {
+        Binding(
+            get: {
+                watches.first(where: { $0.role == role })?.ciSelector != nil
+            },
+            set: { isEnabled in
+                if let index = watches.firstIndex(where: { $0.role == role }) {
+                    watches[index].ciSelector = isEnabled ? fallback : nil
+                }
+            }
+        )
+    }
+}
+
+private struct BranchRoleEditor: View {
+    let title: String
+    @Binding var isEnabled: Bool
+    @Binding var selector: BranchSelector
+    @Binding var ciSelector: BranchSelector
+    @Binding var ciSelectorEnabled: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle(title, isOn: $isEnabled)
+                .toggleStyle(.checkbox)
+                .font(.caption)
+            if isEnabled {
+                BranchSelectorEditor(selector: $selector)
+                Toggle("CI/CD 使用其他分支或规则", isOn: $ciSelectorEnabled)
+                    .toggleStyle(.checkbox)
+                    .font(.caption2)
+                if ciSelectorEnabled {
+                    BranchSelectorEditor(selector: $ciSelector)
+                }
+            }
+        }
+    }
+}
+
+struct BranchSelectorEditor: View {
+    @Binding var selector: BranchSelector
+
+    private enum Mode: String, CaseIterable, Identifiable {
+        case fixed = "固定分支"
+        case rule = "动态匹配最新"
+        case regex = "自定义正则"
+        var id: String { rawValue }
+    }
+
+    @State private var mode: Mode = .fixed
+    @State private var fixedBranch = "main"
+    @State private var rulePrefix = "test"
+    @State private var ruleSeparator = ""
+    @State private var ruleFormat: BranchDateFormat = .yyyymmdd
+    @State private var regexPattern = "^test-\\d{8}$"
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Picker("类型", selection: $mode) {
+                ForEach(Mode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            switch mode {
+            case .fixed:
+                TextField("分支名", text: $fixedBranch)
+                    .textFieldStyle(.roundedBorder)
+            case .rule:
+                HStack {
+                    TextField("前缀", text: $rulePrefix)
+                        .textFieldStyle(.roundedBorder)
+                    TextField("分隔符", text: $ruleSeparator)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 70)
+                    Picker("", selection: $ruleFormat) {
+                        ForEach(BranchDateFormat.allCases, id: \.self) { format in
+                            Text(format.displayName).tag(format)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 150)
+                }
+                Text("匹配示例: \(exampleBranch)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            case .regex:
+                TextField("^test-\\d{8}$", text: $regexPattern)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.caption, design: .monospaced))
+            }
+        }
+        .onAppear { syncFromSelector() }
+        .onChange(of: mode) { _, _ in publish() }
+        .onChange(of: fixedBranch) { _, _ in publish() }
+        .onChange(of: rulePrefix) { _, _ in publish() }
+        .onChange(of: ruleSeparator) { _, _ in publish() }
+        .onChange(of: ruleFormat) { _, _ in publish() }
+        .onChange(of: regexPattern) { _, _ in publish() }
+    }
+
+    private var exampleBranch: String {
+        let prefix = rulePrefix.isEmpty ? "test" : rulePrefix
+        let head = "\(prefix)\(ruleSeparator)"
+        switch ruleFormat {
+        case .yyyymmdd: return "\(head)20260525"
+        case .yyyymmddDashed: return "\(head)2026-05-25"
+        case .yyyymmddDotted: return "\(head)2026.05.25"
+        case .yyyymmddWithTail: return "\(head)20260525-hotfix"
+        }
+    }
+
+    private func syncFromSelector() {
+        switch selector {
+        case .fixed(let branch):
+            mode = .fixed
+            fixedBranch = branch
+        case .rule(let prefix, let separator, let format):
+            mode = .rule
+            rulePrefix = prefix
+            ruleSeparator = separator
+            ruleFormat = format
+        case .regex(let pattern):
+            mode = .regex
+            regexPattern = pattern
+        }
+    }
+
+    private func publish() {
+        switch mode {
+        case .fixed:
+            selector = .fixed(fixedBranch)
+        case .rule:
+            selector = .rule(prefix: rulePrefix, separator: ruleSeparator, format: ruleFormat)
+        case .regex:
+            selector = .regex(regexPattern)
+        }
     }
 }

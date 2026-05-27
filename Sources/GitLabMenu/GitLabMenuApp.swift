@@ -6,12 +6,22 @@ struct GitLabMenuApp: App {
     @State private var settings: SettingsStore
     @State private var projects = ProjectStore()
     @State private var cloneJobs = CloneJobStore()
+    @State private var pipelineMonitor = PipelineMonitorStore()
     @State private var fatalLoadError: String?
 
     init() {
         do {
             try AppPaths.ensureSupportDirectoryExists()
-            _settings = State(initialValue: try SettingsStore())
+            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+                let testConfig = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("glm-xctest-\(UUID().uuidString).json")
+                _settings = State(initialValue: try SettingsStore(
+                    configFile: ConfigFile(url: testConfig),
+                    keychain: KeychainHelper(service: "GitLabMenuTests-\(UUID().uuidString)")
+                ))
+            } else {
+                _settings = State(initialValue: try SettingsStore())
+            }
             _fatalLoadError = State(initialValue: nil)
         } catch {
             let stub = try! SettingsStore(
@@ -30,6 +40,7 @@ struct GitLabMenuApp: App {
                 .environment(settings)
                 .environment(projects)
                 .environment(cloneJobs)
+                .environment(pipelineMonitor)
         }
 
         MenuBarExtra("GitLabMenu", systemImage: "network") {
@@ -37,6 +48,7 @@ struct GitLabMenuApp: App {
                 .environment(settings)
                 .environment(projects)
                 .environment(cloneJobs)
+                .environment(pipelineMonitor)
         }
         .menuBarExtraStyle(.window)
 
@@ -51,6 +63,7 @@ struct GitLabMenuApp: App {
                 .environment(settings)
                 .environment(projects)
                 .environment(cloneJobs)
+                .environment(pipelineMonitor)
         }
         .windowResizability(.contentSize)
     }
